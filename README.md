@@ -27,10 +27,23 @@
 ## Установка
 
 1. Возьмите архив под архитектуру колонки из релизов или соберите самостоятельно:
-   - `dist/jarvis-plugin-arm64.zip`
-   - `dist/jarvis-plugin-armv7.zip`
+   - `dist/jarvis-plugin-arm64.zip` (Linux aarch64)
+   - `dist/jarvis-plugin-armv7.zip` (Linux armv7)
+   - `dist/jarvis-plugin-android-arm64.zip` (Android ARM64 / Станция 1)
 2. В сборках YaJarvis с поддержкой загрузки `.zip` (PR #352) плагин ставится и обновляется прямо через карточку плагина в веб-панели.
 3. Заполните `ma_url` и общий `ma_token` в настройках плагина.
+
+## Что нового
+
+### После `0.3.4` (в `main`)
+- **Android ARM64 для Станции 1** (PR #1 от Nicornru): `build.sh` теперь собирает `dist/jarvis-plugin-android-arm64.zip` (`aarch64-linux-android`, NDK clang API 23, `llvm-ar`, `arch: "android-arm64"` в `plugin.json`).
+- **Настройка `radio_mode_default` («Бесконечная очередь (radio mode)»)**: переключатель в настройках плагина (по умолчанию `false`), который управляет автоматическим подбором похожих треков через `radio_playlist://` при запуске из UI (`play`), через `ma_play` (если `radio_mode` не передан явно) и в `ma_wave` из плейлиста.
+
+### `0.3.4`
+- **Меньший буфер Sendspin (~1 с)** и мгновенный сброс `aplay` при `prev` / `next` / `stop` — треки переключаются и останавливаются без хвоста старого аудио.
+
+### `0.3.3`
+- **Сохранение состояния паузы при `stream/end` в Sendspin**: после голосовой паузы ядро YaJarvis корректно удерживает `active && paused` и возобновляет музыку через `resume_if_voice_paused()` по окончании диалога.
 
 ## Настройки в панели YaJarvis
 
@@ -42,6 +55,7 @@
 | `sendspin_enabled` | `bool` | — | `true` | Воспроизводить звук на этой колонке через Sendspin |
 | `sendspin_url` | `text` | — | `""` | Необязательный адрес Sendspin WebSocket (`ws://` / `wss://`); если пусто — вычисляется автоматически как `ws(s)://<хост ma_url>/sendspin` |
 | `wave_seed_limit` | `number` | — | `50` (`5..100`) | Сколько избранных треков брать для запуска волны |
+| `radio_mode_default` | `bool` | — | `false` | Бесконечная очередь (radio mode): автоматически догружать похожие треки после окончания плейлиста или трека |
 
 > Для обратной совместимости старые поля `default_player_id` и `profile_tokens` из прежних `plugins.json` продолжают читаться молча, но из формы настроек `plugin.json` удалены.
 
@@ -119,15 +133,22 @@ cargo test --locked --workspace
 sh build.sh
 ```
 
-`build.sh` (требуются Rust с musl-таргетами, `zig` и `zip`) собирает:
+`build.sh` по умолчанию собирает все три архитектуры (требуются Rust, `zig` для Linux-таргетов, `ANDROID_NDK_HOME` r25+ для `android-arm64` и `zip`):
 - `dist/jarvis-plugin-arm64.zip`
 - `dist/jarvis-plugin-armv7.zip`
+- `dist/jarvis-plugin-android-arm64.zip`
 - `dist/SHA256SUMS`
+
+Для выборочной сборки без NDK или без `zig`:
+
+```sh
+PLUGIN_ARCHES="arm64 armv7" sh build.sh
+PLUGIN_ARCHES=android-arm64 ANDROID_NDK_HOME=/path/to/ndk sh build.sh
+```
 
 ## Известные ограничения
 
 - **ALSA `dmix` при жёсткой остановке:** если завершить процесс плагина сигналом `SIGTERM`/`SIGKILL` во время воспроизведения, дочерний `aplay` может не успеть закрыть `dmix`. Перед обновлением останавливайте воспроизведение (или при зависании снимите осиротевший `aplay`, освободив `/dev/snd/pcmC0D0p`).
-- **`can_like: false` в виджете «Плеер»:** кнопка лайка в карточке панели пока не подключена; лайки работают голосом (`ma_like`, `ma_unlike`, «ма лайк»).
 - **Обратная совместимость:** `default_player_id` и `profile_tokens` скрыты из формы настроек, но читаются из старых `plugins.json`.
 
 ## Лицензия
