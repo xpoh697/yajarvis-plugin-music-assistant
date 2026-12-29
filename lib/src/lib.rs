@@ -1246,8 +1246,46 @@ impl MusicAssistantPlugin {
                 Ok(json!({"value": reply, "state": self.music_state_json()}))
             }
             "search" => {
-                let res = self.tool_search(args).await?;
-                Ok(json!({"value": {"result": res}, "state": self.music_state_json()}))
+                let query = args
+                    .get("query")
+                    .or_else(|| args.get("q"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if query.is_empty() {
+                    return Ok(json!({"value": {"items": []}, "state": self.music_state_json()}));
+                }
+                let (ma_url, token, is_personal, _) = self.resolve_auth()?;
+                let types = media_types_from_arg(args.get("media_type").and_then(Value::as_str));
+                let res = self
+                    .client
+                    .search(&ma_url, &token, query, &types, 15)
+                    .await
+                    .map_err(|e| map_auth_error(e, is_personal))?;
+                let mut items: Vec<Value> = Vec::new();
+                for kind in ["tracks", "playlists", "albums", "artists", "radios"] {
+                    let Some(arr) = res.get(kind).and_then(Value::as_array) else {
+                        continue;
+                    };
+                    let item_kind = kind.trim_end_matches('s');
+                    for raw in arr {
+                        let Some(mut obj) = extract_queue_item_json(&ma_url, raw) else {
+                            continue;
+                        };
+                        if let Some(map) = obj.as_object_mut() {
+                            map.entry("kind".to_owned())
+                                .or_insert_with(|| json!(item_kind));
+                        }
+                        items.push(obj);
+                        if items.len() >= 25 {
+                            break;
+                        }
+                    }
+                    if items.len() >= 25 {
+                        break;
+                    }
+                }
+                Ok(json!({"value": {"items": items}, "state": self.music_state_json()}))
             }
             "radio" => {
                 let on = args.get("on").and_then(Value::as_bool).unwrap_or(true);

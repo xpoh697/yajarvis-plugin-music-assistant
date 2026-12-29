@@ -1,7 +1,7 @@
 {
   "id": "music-assistant",
   "name": "Music Assistant",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "description": "Подключение к Music Assistant 2.11+ с поддержкой разных пользователей по голосу: у каждого свои лайки, дизлайки, плейлисты и персональная волна. Очередь, «Похожие» и прямой звук через Sendspin.",
   "author": "xpoh697",
   "homepage": "https://github.com/xpoh697/yajarvis-plugin-music-assistant",

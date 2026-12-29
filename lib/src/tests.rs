@@ -1706,7 +1706,7 @@ async fn music_rpc_snapshot_wraps_value_and_extracts_track_metadata() {
 fn plugin_json_v0_3_0_manifest_checks() {
     let raw = include_str!("../../plugin.json");
     let manifest: Value = serde_json::from_str(raw).unwrap();
-    assert_eq!(manifest["version"], "0.3.8");
+    assert_eq!(manifest["version"], "0.3.9");
     assert_eq!(manifest["min_core"], "0.11.9");
     assert_eq!(manifest["types"], json!(["music"]));
 
