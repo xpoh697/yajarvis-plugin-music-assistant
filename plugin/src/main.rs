@@ -72,16 +72,27 @@ impl Plugin for Wrapper {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    if let Err(err) = process::serve_rpc(|init, host| {
+    let worker_slot: Arc<std::sync::Mutex<Option<Arc<jarvis_music_assistant::sendspin::SendspinWorker>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let slot_init = worker_slot.clone();
+    let res = process::serve_rpc(move |init, host| {
         let sink: Arc<dyn HostSink> = Arc::new(HostLinkSink(host));
-        Ok(Box::new(Wrapper(MusicAssistantPlugin::new_with_data_dir_and_host(
+        let plugin = MusicAssistantPlugin::new_with_data_dir_and_host(
             &init.settings,
             std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
             sink,
-        ))))
+        );
+        if let Ok(mut guard) = slot_init.lock() {
+            *guard = Some(plugin.sendspin_worker());
+        }
+        Ok(Box::new(Wrapper(plugin)))
     })
-    .await
-    {
+    .await;
+    if let Err(err) = res {
         eprintln!("music-assistant plugin error: {err}");
+    }
+    let worker = worker_slot.lock().ok().and_then(|mut g| g.take());
+    if let Some(w) = worker {
+        w.stop_graceful().await;
     }
 }

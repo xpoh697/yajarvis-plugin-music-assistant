@@ -326,8 +326,24 @@ async fn stop_aplay(aplay: &mut Option<AplayProcess>) {
     }
 }
 
+struct AplayState {
+    proc: Option<AplayProcess>,
+    backoff_until: Option<std::time::Instant>,
+    timeout_streak: u32,
+}
+
+impl AplayState {
+    fn new() -> Self {
+        Self {
+            proc: None,
+            backoff_until: None,
+            timeout_streak: 0,
+        }
+    }
+}
+
 async fn write_pcm_to_aplay(
-    aplay: &mut Option<AplayProcess>,
+    aplay: &mut AplayState,
     sink_mode: &AudioSinkMode,
     device: Option<String>,
     pcm: &[u8],
@@ -338,42 +354,58 @@ async fn write_pcm_to_aplay(
     if pcm.is_empty() {
         return;
     }
+    if let Some(until) = aplay.backoff_until {
+        if std::time::Instant::now() < until {
+            return;
+        }
+        aplay.backoff_until = None;
+    }
     for attempt in 0..2 {
-        let needs_restart = match aplay.as_mut() {
+        let needs_restart = match aplay.proc.as_mut() {
             Some(p) => !p.is_alive() || p.device != device,
             None => true,
         };
         if needs_restart {
-            stop_aplay(aplay).await;
+            stop_aplay(&mut aplay.proc).await;
             match AplayProcess::spawn(aplay_path, device.clone()).await {
-                Ok(p) => *aplay = Some(p),
+                Ok(p) => aplay.proc = Some(p),
                 Err(e) => {
                     eprintln!("music-assistant sendspin: {e}");
+                    aplay.backoff_until = Some(std::time::Instant::now() + Duration::from_secs(3));
                     return;
                 }
             }
         }
-        let Some(p) = aplay.as_mut() else { return };
+        let Some(p) = aplay.proc.as_mut() else { return };
         match tokio::time::timeout(Duration::from_secs(2), p.stdin.write_all(pcm)).await {
-            Ok(Ok(())) => return,
+            Ok(Ok(())) => {
+                aplay.timeout_streak = 0;
+                return;
+            }
             Ok(Err(e)) => {
                 if attempt == 0 {
                     eprintln!("music-assistant sendspin: запись в aplay не удалась: {e}");
-                    stop_aplay(aplay).await;
+                    stop_aplay(&mut aplay.proc).await;
                     continue;
                 }
                 eprintln!("music-assistant sendspin: запись в aplay не удалась после перезапуска: {e}");
-                stop_aplay(aplay).await;
+                stop_aplay(&mut aplay.proc).await;
+                aplay.backoff_until = Some(std::time::Instant::now() + Duration::from_secs(3));
                 return;
             }
             Err(_) => {
-                if attempt == 0 {
+                aplay.timeout_streak = aplay.timeout_streak.saturating_add(1);
+                if attempt == 0 && aplay.timeout_streak <= 2 {
                     eprintln!("music-assistant sendspin: таймаут записи в aplay (2 с), перезапуск");
-                    stop_aplay(aplay).await;
+                    stop_aplay(&mut aplay.proc).await;
                     continue;
                 }
-                eprintln!("music-assistant sendspin: таймаут записи в aplay после перезапуска");
-                stop_aplay(aplay).await;
+                eprintln!(
+                    "music-assistant sendspin: ALSA/dmix не принимает звук (серия таймаутов: {}) — пауза 3 с перед повтором",
+                    aplay.timeout_streak
+                );
+                stop_aplay(&mut aplay.proc).await;
+                aplay.backoff_until = Some(std::time::Instant::now() + Duration::from_secs(3));
                 return;
             }
         }
@@ -382,6 +414,7 @@ async fn write_pcm_to_aplay(
 
 struct WorkerHandle {
     cancel: watch::Sender<bool>,
+    done: Arc<Notify>,
 }
 
 /// Callback that builds a YaJarvis `Remote` JSON object for `music.state` notifications.
@@ -476,6 +509,8 @@ impl SendspinWorker {
             return;
         };
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let done = Arc::new(Notify::new());
+        let done_task = done.clone();
         let host = self.host.clone();
         let sink_mode = self.sink_mode.clone();
         let volume_gain = self.volume_gain.clone();
@@ -496,9 +531,13 @@ impl SendspinWorker {
                 cancel_rx,
             )
             .await;
+            done_task.notify_waiters();
         });
         let mut handle = self.handle.lock().unwrap_or_else(|e| e.into_inner());
-        *handle = Some(WorkerHandle { cancel: cancel_tx });
+        *handle = Some(WorkerHandle {
+            cancel: cancel_tx,
+            done,
+        });
     }
 
     pub fn stop(&self) {
@@ -507,6 +546,20 @@ impl SendspinWorker {
             *desired = None;
         }
         self.stop_inner();
+    }
+
+    /// Cancels the worker and waits briefly so `aplay` closes via EOF (`snd_pcm_close()`)
+    /// instead of being SIGKILLed on shutdown/update.
+    pub async fn stop_graceful(&self) {
+        {
+            let mut desired = self.desired.lock().unwrap_or_else(|e| e.into_inner());
+            *desired = None;
+        }
+        let handle = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = handle {
+            let _ = h.cancel.send(true);
+            let _ = tokio::time::timeout(Duration::from_millis(800), h.done.notified()).await;
+        }
     }
 
     fn stop_inner(&self) {
@@ -609,8 +662,8 @@ async fn run_connection(
         }
     }
 
-    let ws = match try_ws_connect(url, cancel).await {
-        Ok(ws) => ws,
+    let (ws, connected_url) = match try_ws_connect(url, cancel).await {
+        Ok(ws) => (ws, url.to_owned()),
         Err(()) => {
             if *cancel.borrow() {
                 return false;
@@ -623,11 +676,15 @@ async fn run_connection(
                 redact_ws_url(&fb)
             );
             match try_ws_connect(&fb, cancel).await {
-                Ok(ws) => ws,
+                Ok(ws) => (ws, fb),
                 Err(()) => return false,
             }
         }
     };
+    eprintln!(
+        "music-assistant sendspin: подключено к {}",
+        redact_ws_url(&connected_url)
+    );
     let (mut write, mut read) = ws.split();
 
     // 1. client/hello
@@ -681,7 +738,7 @@ async fn run_connection(
     }
 
     let mut is_first = true;
-    let mut aplay: Option<AplayProcess> = None;
+    let mut aplay = AplayState::new();
     let mut tick = interval_at(Instant::now() + TIME_SYNC_INTERVAL, TIME_SYNC_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -708,7 +765,7 @@ async fn run_connection(
                 break;
             }
             _ = flush_notify.notified() => {
-                stop_aplay(&mut aplay).await;
+                stop_aplay(&mut aplay.proc).await;
                 is_first = true;
                 let _ = host
                     .call("music.pcm", json!({"first": true, "pcm": ""}), Duration::from_secs(5))
@@ -740,14 +797,14 @@ async fn run_connection(
                                 report_state(true).await;
                             }
                             "stream/clear" => {
-                                stop_aplay(&mut aplay).await;
+                                stop_aplay(&mut aplay.proc).await;
                                 is_first = true;
                                 let _ = host
                                     .call("music.pcm", json!({"first": true, "pcm": ""}), Duration::from_secs(5))
                                     .await;
                             }
                             "stream/end" => {
-                                stop_aplay(&mut aplay).await;
+                                stop_aplay(&mut aplay.proc).await;
                                 is_first = true;
                                 was_playing = false;
                                 let _ = host
@@ -842,8 +899,8 @@ async fn run_connection(
                                 write_pcm_to_aplay(&mut aplay, sink_mode, device, &out).await;
                             } else if let Some(dev) = device {
                                 // Ensure device change is applied even if core queued/returned empty pcm.
-                                if aplay.as_ref().is_some_and(|p| p.device != Some(dev.clone())) {
-                                    stop_aplay(&mut aplay).await;
+                                if aplay.proc.as_ref().is_some_and(|p| p.device != Some(dev.clone())) {
+                                    stop_aplay(&mut aplay.proc).await;
                                 }
                             }
                         }
@@ -858,7 +915,7 @@ async fn run_connection(
         }
     }
 
-    stop_aplay(&mut aplay).await;
+    stop_aplay(&mut aplay.proc).await;
     if was_playing || playing.load(Ordering::Relaxed) {
         let _ = host
             .call("music.pcm", json!({"first": true, "pcm": ""}), Duration::from_secs(5))
