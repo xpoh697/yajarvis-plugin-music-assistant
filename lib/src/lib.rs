@@ -2272,26 +2272,55 @@ fn build_remote_state(playing: bool, paused: bool, info: Option<&QueueTrackInfo>
     obj
 }
 
+fn resolve_single_image(ma_url: &str, img: &Value) -> Option<String> {
+    if let Some(path) = img.get("path").and_then(Value::as_str).map(str::trim)
+        && (path.starts_with("https://") || path.starts_with("http://"))
+    {
+        return Some(path.to_owned());
+    }
+    if let Some(proxy_id) = img
+        .get("proxy_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_safe_id(s))
+        && let Ok(base) = normalize_ma_url(ma_url)
+    {
+        return Some(format!("{base}/imageproxy/{proxy_id}?size=512&fmt=jpg"));
+    }
+    None
+}
+
 fn extract_image_url(ma_url: &str, item: &Value, media_item: &Value) -> String {
-    let candidates = [
+    let direct = [
         item.get("image"),
         media_item.get("image"),
         media_item.get("album").and_then(|a| a.get("image")),
     ];
-    for img in candidates.into_iter().flatten() {
-        if let Some(path) = img.get("path").and_then(Value::as_str).map(str::trim)
-            && (path.starts_with("https://") || path.starts_with("http://"))
-        {
-            return path.to_owned();
+    for img in direct.into_iter().flatten() {
+        if let Some(url) = resolve_single_image(ma_url, img) {
+            return url;
         }
-        if let Some(proxy_id) = img
-            .get("proxy_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && is_safe_id(s))
-            && let Ok(base) = normalize_ma_url(ma_url)
+    }
+    // `music/search` returns MediaItems with covers inside `metadata.images[]` instead of top-level `image`.
+    let meta_lists = [
+        media_item.get("metadata").and_then(|m| m.get("images")),
+        media_item
+            .get("album")
+            .and_then(|a| a.get("metadata"))
+            .and_then(|m| m.get("images")),
+        item.get("metadata").and_then(|m| m.get("images")),
+    ];
+    for list in meta_lists.into_iter().flatten() {
+        let Some(arr) = list.as_array() else { continue };
+        // Prefer `type == "thumb"`, then fall back to any valid image entry.
+        for img in arr
+            .iter()
+            .filter(|i| i.get("type").and_then(Value::as_str) == Some("thumb"))
+            .chain(arr.iter())
         {
-            return format!("{base}/imageproxy/{proxy_id}?size=512&fmt=jpg");
+            if let Some(url) = resolve_single_image(ma_url, img) {
+                return url;
+            }
         }
     }
     String::new()
@@ -2302,7 +2331,7 @@ fn extract_queue_track_info(ma_url: &str, q: &Value) -> Option<QueueTrackInfo> {
     if item.is_null() {
         return None;
     }
-    let media_item = item.get("media_item").unwrap_or(&Value::Null);
+    let media_item = item.get("media_item").filter(|v| v.is_object()).unwrap_or(item);
     let raw_item_name = item
         .get("name")
         .and_then(Value::as_str)
@@ -2341,6 +2370,7 @@ fn extract_queue_track_info(ma_url: &str, q: &Value) -> Option<QueueTrackInfo> {
     let id = media_item
         .get("uri")
         .and_then(Value::as_str)
+        .or_else(|| item.get("uri").and_then(Value::as_str))
         .or_else(|| item.get("queue_item_id").and_then(Value::as_str))
         .unwrap_or("")
         .trim()
@@ -2388,7 +2418,7 @@ fn extract_queue_item_json(ma_url: &str, item: &Value) -> Option<Value> {
     if item.is_null() {
         return None;
     }
-    let media_item = item.get("media_item").unwrap_or(&Value::Null);
+    let media_item = item.get("media_item").filter(|v| v.is_object()).unwrap_or(item);
     let raw_item_name = item.get("name").and_then(Value::as_str).unwrap_or("").trim();
     let media_title = media_item.get("name").and_then(Value::as_str).unwrap_or("").trim();
     let (title, fallback_author) = if !media_title.is_empty() {
@@ -2419,6 +2449,7 @@ fn extract_queue_item_json(ma_url: &str, item: &Value) -> Option<Value> {
     let id = media_item
         .get("uri")
         .and_then(Value::as_str)
+        .or_else(|| item.get("uri").and_then(Value::as_str))
         .or_else(|| item.get("queue_item_id").and_then(Value::as_str))
         .unwrap_or("")
         .trim()

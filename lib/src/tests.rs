@@ -318,6 +318,42 @@ async fn like_and_dislike_use_set_item_and_dislike_skips_next() {
 }
 
 #[tokio::test]
+async fn music_rpc_search_returns_flat_media_items_with_ids() {
+    let (url, _log) = spawn_mock_ma(|cmd, _args, _auth| {
+        let result = match cmd.as_str() {
+            "music/search" => json!({
+                "tracks": [{
+                    "uri": "library://track/77",
+                    "name": "Перемен",
+                    "duration": 295,
+                    "artists": [{"name": "Кино"}],
+                    "metadata": {"images": [{"remotely_accessible": true, "path": "https://img.example/kino.jpg"}]}
+                }]
+            }),
+            _ => json!([]),
+        };
+        (StatusCode::OK, json!({"result": result}))
+    })
+    .await;
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("tok-shared"));
+    settings.insert("sendspin_enabled".into(), json!(false));
+    let plugin = MusicAssistantPlugin::new_with_data_dir(&settings, temp_dir("rpc-search"));
+    let res = plugin
+        .handle_music_rpc(&json!({"op": "search", "args": {"q": "Кино - перемен"}}))
+        .await
+        .unwrap();
+    let items = res["value"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["ID"], "library://track/77");
+    assert_eq!(items[0]["Title"], "Перемен");
+    assert_eq!(items[0]["Author"], "Кино");
+    assert_eq!(items[0]["Art"], "https://img.example/kino.jpg");
+    assert_eq!(items[0]["kind"], "track");
+}
+
+#[tokio::test]
 async fn music_rpc_radio_and_related_work() {
     let (url, log) = spawn_mock_ma(|cmd, _args, _auth| {
         let result = match cmd.as_str() {
@@ -1706,7 +1742,7 @@ async fn music_rpc_snapshot_wraps_value_and_extracts_track_metadata() {
 fn plugin_json_v0_3_0_manifest_checks() {
     let raw = include_str!("../../plugin.json");
     let manifest: Value = serde_json::from_str(raw).unwrap();
-    assert_eq!(manifest["version"], "0.3.9");
+    assert_eq!(manifest["version"], "0.3.10");
     assert_eq!(manifest["min_core"], "0.11.9");
     assert_eq!(manifest["types"], json!(["music"]));
 
