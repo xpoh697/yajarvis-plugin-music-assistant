@@ -73,6 +73,35 @@ pub fn derive_sendspin_url(ma_url: &str, override_url: &str) -> Result<String, S
     Ok(format!("{ws_scheme}://{authority}/sendspin"))
 }
 
+/// Strips query, fragment, and userinfo before logging a WebSocket URL.
+pub(crate) fn redact_ws_url(raw: &str) -> String {
+    let Ok(mut u) = reqwest::Url::parse(raw) else {
+        return "<invalid-url>".into();
+    };
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    u.set_query(None);
+    u.set_fragment(None);
+    u.to_string()
+}
+
+/// For plain `ws://<host>:<port>/sendspin` URLs on a non-8927 port (e.g. `:8095`),
+/// returns `ws://<host>:8927/sendspin` as an automatic fallback for direct LAN setups without a reverse proxy.
+pub(crate) fn fallback_sendspin_url(primary_ws: &str) -> Option<String> {
+    let mut u = reqwest::Url::parse(primary_ws).ok()?;
+    if u.scheme() != "ws" {
+        return None;
+    }
+    if u.port() == Some(8927) {
+        return None;
+    }
+    if !u.path().trim_end_matches('/').ends_with("/sendspin") {
+        return None;
+    }
+    u.set_port(Some(8927)).ok()?;
+    Some(u.to_string())
+}
+
 pub fn validate_ws_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() || trimmed.len() > 256 {
@@ -553,18 +582,49 @@ async fn run_connection(
     state_builder: &Mutex<StateBuilder>,
     cancel: &mut watch::Receiver<bool>,
 ) -> bool {
-    let connect_fut = tokio_tungstenite::connect_async(url);
-    let ws = tokio::select! {
-        _ = cancel.changed() => return false,
-        res = tokio::time::timeout(Duration::from_secs(8), connect_fut) => match res {
-            Ok(Ok((ws, _))) => ws,
-            Ok(Err(_)) => {
-                eprintln!("music-assistant sendspin: ошибка подключения");
+    async fn try_ws_connect(
+        target: &str,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        (),
+    > {
+        let safe = redact_ws_url(target);
+        let connect_fut = tokio_tungstenite::connect_async(target);
+        tokio::select! {
+            _ = cancel.changed() => Err(()),
+            res = tokio::time::timeout(Duration::from_secs(8), connect_fut) => match res {
+                Ok(Ok((ws, _))) => Ok(ws),
+                Ok(Err(e)) => {
+                    eprintln!("music-assistant sendspin: ошибка подключения к {safe}: {e}");
+                    Err(())
+                }
+                Err(_) => {
+                    eprintln!("music-assistant sendspin: таймаут подключения к {safe}");
+                    Err(())
+                }
+            }
+        }
+    }
+
+    let ws = match try_ws_connect(url, cancel).await {
+        Ok(ws) => ws,
+        Err(()) => {
+            if *cancel.borrow() {
                 return false;
             }
-            Err(_) => {
-                eprintln!("music-assistant sendspin: таймаут подключения");
+            let Some(fb) = fallback_sendspin_url(url) else {
                 return false;
+            };
+            eprintln!(
+                "music-assistant sendspin: пробую резервный адрес {}",
+                redact_ws_url(&fb)
+            );
+            match try_ws_connect(&fb, cancel).await {
+                Ok(ws) => ws,
+                Err(()) => return false,
             }
         }
     };

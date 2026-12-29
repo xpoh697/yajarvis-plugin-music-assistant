@@ -1153,6 +1153,22 @@ fn sendspin_url_derivation_and_validation() {
         "ws://192.0.2.10:8095/sendspin"
     );
     assert_eq!(
+        sendspin::fallback_sendspin_url("ws://192.0.2.10:8095/sendspin").as_deref(),
+        Some("ws://192.0.2.10:8927/sendspin")
+    );
+    assert_eq!(
+        sendspin::fallback_sendspin_url("ws://192.0.2.10:8927/sendspin"),
+        None
+    );
+    assert_eq!(
+        sendspin::fallback_sendspin_url("wss://ma.example.org/sendspin"),
+        None
+    );
+    assert_eq!(
+        sendspin::redact_ws_url("ws://user:pass@192.0.2.10:8095/sendspin?token=secret#frag"),
+        "ws://192.0.2.10:8095/sendspin"
+    );
+    assert_eq!(
         sendspin::derive_sendspin_url("http://192.0.2.10:8095", "wss://custom.example/ws/sendspin")
             .unwrap(),
         "wss://custom.example/ws/sendspin"
@@ -1690,7 +1706,7 @@ async fn music_rpc_snapshot_wraps_value_and_extracts_track_metadata() {
 fn plugin_json_v0_3_0_manifest_checks() {
     let raw = include_str!("../../plugin.json");
     let manifest: Value = serde_json::from_str(raw).unwrap();
-    assert_eq!(manifest["version"], "0.3.6");
+    assert_eq!(manifest["version"], "0.3.7");
     assert_eq!(manifest["min_core"], "0.11.9");
     assert_eq!(manifest["types"], json!(["music"]));
 
