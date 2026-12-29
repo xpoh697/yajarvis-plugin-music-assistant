@@ -64,6 +64,13 @@
       "min": 5,
       "max": 100,
       "default": 50
+    },
+    {
+      "key": "radio_mode_default",
+      "label": "Бесконечная очередь (radio mode)",
+      "type": "bool",
+      "hint": "Автоматически догружать похожие треки после окончания плейлиста или трека.",
+      "default": false
     }
   ]
 }

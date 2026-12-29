@@ -58,6 +58,7 @@ pub struct Config {
     /// Legacy setting kept silently for backward compatibility with old `plugins.json`.
     pub profile_tokens: BTreeMap<String, String>,
     pub wave_seed_limit: usize,
+    pub radio_mode_default: bool,
     pub sendspin_enabled: bool,
     pub sendspin_url: String,
 }
@@ -71,6 +72,7 @@ impl Default for Config {
             default_player_id: String::new(),
             profile_tokens: BTreeMap::new(),
             wave_seed_limit: 50,
+            radio_mode_default: false,
             sendspin_enabled: true,
             sendspin_url: String::new(),
         }
@@ -119,6 +121,10 @@ impl Config {
             .and_then(Value::as_i64)
             .unwrap_or(50)
             .clamp(5, 100) as usize;
+        let radio_mode_default = settings
+            .get("radio_mode_default")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         Self {
             enabled,
             ma_url,
@@ -126,6 +132,7 @@ impl Config {
             default_player_id,
             profile_tokens,
             wave_seed_limit,
+            radio_mode_default,
             sendspin_enabled,
             sendspin_url,
         }
@@ -1068,7 +1075,7 @@ impl MusicAssistantPlugin {
                     )
                     .await?;
                 self.client
-                    .play_media(&ma_url, &token, &queue_id, &[uri], "play", false)
+                    .play_media(&ma_url, &token, &queue_id, &[uri], "play", cfg.radio_mode_default)
                     .await
                     .map_err(|e| map_auth_error(e, is_personal))?;
                 self.refresh_track_cache().await;
@@ -1684,7 +1691,7 @@ impl MusicAssistantPlugin {
         let radio_mode = args
             .get("radio_mode")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(cfg.radio_mode_default);
         self.client
             .play_media(&ma_url, &token, &queue_id, &[uri], "play", radio_mode)
             .await
@@ -1923,7 +1930,7 @@ impl MusicAssistantPlugin {
         };
         if let Some((uri, name)) = wave_playlist {
             self.client
-                .play_media(&ma_url, &token, &queue_id, &[uri], "play", false)
+                .play_media(&ma_url, &token, &queue_id, &[uri], "play", cfg.radio_mode_default)
                 .await
                 .map_err(|e| map_auth_error(e, is_personal))?;
             return Ok(format!("Включил волну из плейлиста «{name}»."));
