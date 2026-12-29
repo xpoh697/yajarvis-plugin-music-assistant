@@ -1151,6 +1151,62 @@ impl MusicAssistantPlugin {
                 self.refresh_track_cache().await;
                 Ok(json!({"state": self.music_state_json()}))
             }
+            "seek" => {
+                let (ma_url, token, is_personal, cfg) = self.resolve_auth()?;
+                let (player_id, queue_id) = self
+                    .resolve_player(
+                        &ma_url,
+                        &token,
+                        is_personal,
+                        &cfg,
+                        args.get("player_id").and_then(Value::as_str),
+                    )
+                    .await?;
+                let q = self
+                    .client
+                    .active_queue(&ma_url, &token, &player_id)
+                    .await
+                    .map_err(|e| map_auth_error(e, is_personal))?;
+                let target_qid = q
+                    .get("queue_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && is_safe_id(s))
+                    .unwrap_or(&queue_id)
+                    .to_owned();
+                let cur_pos = q
+                    .get("elapsed_time")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let dur = q
+                    .get("current_item")
+                    .and_then(|c| c.get("duration"))
+                    .and_then(Value::as_f64)
+                    .filter(|d| *d > 0.0);
+                let abs = args.get("abs").and_then(Value::as_bool).unwrap_or(true);
+                let raw_target = if let Some(delta) = args.get("delta").and_then(Value::as_f64).filter(|x| x.is_finite()) {
+                    if abs { delta } else { cur_pos + delta }
+                } else if let Some(pos) = args
+                    .get("position")
+                    .or_else(|| args.get("pos"))
+                    .and_then(Value::as_f64)
+                    .filter(|x| x.is_finite())
+                {
+                    pos
+                } else {
+                    return Err("Неверная позиция перемотки.".into());
+                };
+                let clamped = match dur {
+                    Some(d) => raw_target.clamp(0.0, d),
+                    None => raw_target.max(0.0),
+                };
+                self.client
+                    .seek_queue(&ma_url, &token, &target_qid, clamped.round() as u64)
+                    .await
+                    .map_err(|e| map_auth_error(e, is_personal))?;
+                self.sendspin.flush();
+                self.refresh_track_cache().await;
+                Ok(json!({"state": self.music_state_json()}))
+            }
             "like" => {
                 let desired = args.get("liked").and_then(Value::as_bool).unwrap_or(true);
                 let (ma_url, token, is_personal, cfg) = self.resolve_auth()?;

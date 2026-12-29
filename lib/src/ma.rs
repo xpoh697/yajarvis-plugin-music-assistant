@@ -657,6 +657,25 @@ impl MaClient {
         .await
     }
 
+    pub async fn seek_queue(
+        &self,
+        ma_url: &str,
+        token: &str,
+        queue_id: &str,
+        position: u64,
+    ) -> Result<Value, MaError> {
+        if !is_safe_id(queue_id) {
+            return Err(MaError::InvalidInput("Некорректный queue_id.".into()));
+        }
+        self.call(
+            ma_url,
+            token,
+            "player_queues/seek",
+            json!({"queue_id": queue_id, "position": position}),
+        )
+        .await
+    }
+
     /// Enables or disables MA 2.11+ Autoplay on a queue (`player_queues/autoplay`).
     pub async fn set_autoplay(
         &self,
