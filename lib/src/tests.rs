@@ -318,6 +318,34 @@ async fn like_and_dislike_use_set_item_and_dislike_skips_next() {
 }
 
 #[tokio::test]
+async fn set_favorite_adds_non_library_uri_before_disliking() {
+    let (url, log) = spawn_mock_ma(|cmd, args, _auth| match cmd.as_str() {
+        "music/library/add_item" => {
+            assert_eq!(args["item"], "yandex_music--demo://track/123");
+            (
+                StatusCode::OK,
+                json!({"result": {"uri": "library://track/999", "media_type": "track", "item_id": "999"}}),
+            )
+        }
+        "music/favorites/set_item" => {
+            assert_eq!(args["item"], "library://track/999");
+            assert_eq!(args["favorite"], false);
+            (StatusCode::OK, json!({"result": true}))
+        }
+        _ => (StatusCode::OK, json!({"result": {}})),
+    })
+    .await;
+    let client = ma::MaClient::new();
+    client
+        .set_favorite(&url, "tok", "yandex_music--demo://track/123", Some(false))
+        .await
+        .unwrap();
+    let calls = log.lock().unwrap();
+    let cmds: Vec<&str> = calls.iter().map(|(_, c, _)| c.as_str()).collect();
+    assert_eq!(cmds, vec!["music/library/add_item", "music/favorites/set_item"]);
+}
+
+#[tokio::test]
 async fn music_rpc_search_returns_flat_media_items_with_ids() {
     let (url, _log) = spawn_mock_ma(|cmd, _args, _auth| {
         let result = match cmd.as_str() {
@@ -1742,7 +1770,7 @@ async fn music_rpc_snapshot_wraps_value_and_extracts_track_metadata() {
 fn plugin_json_v0_3_0_manifest_checks() {
     let raw = include_str!("../../plugin.json");
     let manifest: Value = serde_json::from_str(raw).unwrap();
-    assert_eq!(manifest["version"], "0.3.10");
+    assert_eq!(manifest["version"], "0.3.11");
     assert_eq!(manifest["min_core"], "0.11.9");
     assert_eq!(manifest["types"], json!(["music"]));
 

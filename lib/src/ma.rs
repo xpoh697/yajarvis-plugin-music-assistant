@@ -534,6 +534,8 @@ impl MaClient {
 
     /// Sets per-user favorite state via MA 2.11+ `music/favorites/set_item`.
     /// `Some(true)` = like, `Some(false)` = dislike, `None` = clear.
+    /// For non-`library://` provider URIs (e.g. tracks from radio/wave), adds the item
+    /// to the MA library first so likes/dislikes persist in `music/tracks/library_items`.
     pub async fn set_favorite(
         &self,
         ma_url: &str,
@@ -541,9 +543,48 @@ impl MaClient {
         uri: &str,
         favorite: Option<bool>,
     ) -> Result<Value, MaError> {
-        if !is_safe_ma_uri(uri) {
+        let trimmed = uri.trim();
+        if !is_safe_ma_uri(trimmed) {
             return Err(MaError::InvalidInput("Некорректный URI трека для избранного.".into()));
         }
+        let target_uri = if favorite.is_some()
+            && !trimmed.to_ascii_lowercase().starts_with("library://")
+        {
+            match self
+                .call(
+                    ma_url,
+                    token,
+                    "music/library/add_item",
+                    json!({"item": trimmed}),
+                )
+                .await
+            {
+                Ok(added) => {
+                    let lib_uri = added
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .filter(|s| s.to_ascii_lowercase().starts_with("library://") && is_safe_ma_uri(s))
+                        .map(str::to_owned);
+                    if let Some(u) = lib_uri {
+                        u
+                    } else {
+                        let mt = added.get("media_type").and_then(Value::as_str).unwrap_or("track");
+                        let id = added.get("item_id").and_then(Value::as_str).unwrap_or("");
+                        if is_safe_id(id) && matches!(mt, "track" | "artist" | "album" | "playlist" | "radio") {
+                            format!("library://{mt}/{id}")
+                        } else {
+                            trimmed.to_owned()
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("music-assistant: library/add_item failed before set_item: {}", e.message_ru());
+                    trimmed.to_owned()
+                }
+            }
+        } else {
+            trimmed.to_owned()
+        };
         let fav_val = match favorite {
             Some(b) => json!(b),
             None => Value::Null,
@@ -552,7 +593,7 @@ impl MaClient {
             ma_url,
             token,
             "music/favorites/set_item",
-            json!({"item": uri.trim(), "favorite": fav_val}),
+            json!({"item": target_uri, "favorite": fav_val}),
         )
         .await
     }
