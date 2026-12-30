@@ -1083,19 +1083,32 @@ impl MusicAssistantPlugin {
                     if let Some(pid) = args.get("player_id").and_then(Value::as_str) {
                         wave_args["player_id"] = json!(pid);
                     }
-                    self.tool_wave(&wave_args).await
+                    self.tool_wave(&wave_args).await.map(|reply| (reply, Value::Null))
                 } else {
                     let mut play_args = json!({"query": query});
                     if let Some(pid) = args.get("player_id").and_then(Value::as_str) {
                         play_args["player_id"] = json!(pid);
                     }
-                    self.tool_play(&play_args).await
+                    self.tool_play_structured(&play_args).await
                 };
                 match res {
-                    Ok(reply) => {
-                        self.refresh_track_cache().await;
+                    Ok((reply, item_val)) => {
+                        let cached = self.refresh_track_cache().await;
                         let st = self.music_state_json_with_hint(true);
-                        Ok(json!({"state": st, "value": reply}))
+                        let value = if item_val.is_object() {
+                            item_val
+                        } else if let Some(ref tr) = cached {
+                            let t = tr.to_track_json();
+                            json!({
+                                "ID": tr.id,
+                                "Title": tr.title,
+                                "Author": tr.author,
+                                "track": t,
+                            })
+                        } else {
+                            json!(reply)
+                        };
+                        Ok(json!({"state": st, "value": value}))
                     }
                     Err(e) => Ok(json!({"error": e, "state": self.music_state_json()})),
                 }
@@ -1122,9 +1135,15 @@ impl MusicAssistantPlugin {
                     )
                     .await?;
                 self.client
-                    .play_media(&ma_url, &token, &queue_id, &[uri], "play", cfg.radio_mode_default)
+                    .play_media(&ma_url, &token, &queue_id, &[uri], "replace", false)
                     .await
                     .map_err(|e| map_auth_error(e, is_personal))?;
+                if cfg.radio_mode_default {
+                    let _ = self
+                        .client
+                        .set_autoplay(&ma_url, &token, &queue_id, true)
+                        .await;
+                }
                 self.refresh_track_cache().await;
                 Ok(json!({"state": self.music_state_json_with_hint(true)}))
             }
@@ -1162,6 +1181,86 @@ impl MusicAssistantPlugin {
                     .map_err(|e| map_auth_error(e, is_personal))?;
                 self.refresh_track_cache().await;
                 Ok(json!({"state": self.music_state_json_with_hint(true)}))
+            }
+            "queue_move" => {
+                let from = args
+                    .get("index")
+                    .or_else(|| args.get("from"))
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "Неверная исходная позиция в очереди.".to_owned())?
+                    as usize;
+                let to = args
+                    .get("to")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "Неверная целевая позиция в очереди.".to_owned())?
+                    as usize;
+                let (ma_url, token, is_personal, cfg) = self.resolve_auth()?;
+                let (player_id, queue_id) = self
+                    .resolve_player(
+                        &ma_url,
+                        &token,
+                        is_personal,
+                        &cfg,
+                        args.get("player_id").and_then(Value::as_str),
+                    )
+                    .await?;
+                let q = self
+                    .client
+                    .active_queue(&ma_url, &token, &player_id)
+                    .await
+                    .map_err(|e| map_auth_error(e, is_personal))?;
+                let base_idx = q
+                    .get("current_index")
+                    .and_then(Value::as_u64)
+                    .map(|i| i as usize)
+                    .unwrap_or(0);
+                let target_qid = q
+                    .get("queue_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && is_safe_id(s))
+                    .unwrap_or(&queue_id)
+                    .to_owned();
+                let items = self
+                    .client
+                    .queue_items(&ma_url, &token, &target_qid, base_idx + 1, 50)
+                    .await
+                    .map_err(|e| map_auth_error(e, is_personal))?;
+                let item = items
+                    .get(from)
+                    .ok_or_else(|| "Очередь изменилась, обновите список.".to_owned())?;
+                if to >= items.len() {
+                    return Err("Целевая позиция за пределами очереди.".into());
+                }
+                let qid_item = item
+                    .get("queue_item_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| is_safe_id(s))
+                    .ok_or_else(|| "У элемента очереди отсутствует queue_item_id.".to_owned())?;
+                let item_uri = item
+                    .get("media_item")
+                    .and_then(|m| m.get("uri"))
+                    .or_else(|| item.get("uri"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Some(exp) = args
+                    .get("expected")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && exp != qid_item
+                    && exp != item_uri
+                {
+                    return Err("Очередь изменилась, обновите список.".into());
+                }
+                if from != to {
+                    let shift = to as i64 - from as i64;
+                    self.client
+                        .move_queue_item(&ma_url, &token, &target_qid, qid_item, shift)
+                        .await
+                        .map_err(|e| map_auth_error(e, is_personal))?;
+                }
+                Ok(self.music_snapshot_json().await)
             }
             "unqueue" => {
                 let rel_idx = args.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -1524,7 +1623,7 @@ impl MusicAssistantPlugin {
                     {
                         start_item = Some(tr_uri.to_owned());
                     }
-                    let opt = if queue_add { "add" } else { "play" };
+                    let opt = if queue_add { "add" } else { "replace" };
                     self.client
                         .play_media_opts(
                             &ma_url,
@@ -1532,12 +1631,18 @@ impl MusicAssistantPlugin {
                             &queue_id,
                             &[raw_id],
                             opt,
-                            cfg.radio_mode_default,
+                            false,
                             shuffle,
                             start_item.as_deref(),
                         )
                         .await
                         .map_err(|e| map_auth_error(e, is_personal))?;
+                    if !queue_add && cfg.radio_mode_default {
+                        let _ = self
+                            .client
+                            .set_autoplay(&ma_url, &token, &queue_id, true)
+                            .await;
+                    }
                     self.refresh_track_cache().await;
                     return Ok(json!({"state": self.music_state_json_with_hint(true)}));
                 }
@@ -1580,7 +1685,7 @@ impl MusicAssistantPlugin {
                                 args.get("player_id").and_then(Value::as_str),
                             )
                             .await?;
-                        let opt = if queue_add { "add" } else { "play" };
+                        let opt = if queue_add { "add" } else { "replace" };
                         self.client
                             .play_media_opts(
                                 &ma_url,
@@ -1790,7 +1895,7 @@ impl MusicAssistantPlugin {
             }));
         }
         let start_item = start_index.and_then(|idx| uris.get(idx).map(String::as_str));
-        let opt = if queue_add { "add" } else { "play" };
+        let opt = if queue_add { "add" } else { "replace" };
         self.client
             .play_media_opts(
                 &ma_url,
@@ -2200,6 +2305,11 @@ impl MusicAssistantPlugin {
     }
 
     async fn tool_play(&self, args: &Value) -> Result<String, String> {
+        let (reply, _) = self.tool_play_structured(args).await?;
+        Ok(reply)
+    }
+
+    async fn tool_play_structured(&self, args: &Value) -> Result<(String, Value), String> {
         let (ma_url, token, is_personal, cfg) = self.resolve_auth()?;
         let query = args.get("query").and_then(Value::as_str).unwrap_or("").trim();
         if query.is_empty() {
@@ -2217,27 +2327,45 @@ impl MusicAssistantPlugin {
         let types = media_types_from_arg(args.get("media_type").and_then(Value::as_str));
         let res = self
             .client
-            .search(&ma_url, &token, query, &types, 5)
+            .search(&ma_url, &token, query, &types, 10)
             .await
             .map_err(|e| map_auth_error(e, is_personal))?;
-        let found = collect_search_items(&res, &types);
-        let Some((uri, label)) = found.into_iter().next() else {
-            return Ok(format!("Ничего не нашёл по запросу «{query}»."));
+        let Some(best) = pick_best_search_item(&res, &types, query) else {
+            return Ok((format!("Ничего не нашёл по запросу «{query}»."), Value::Null));
         };
         let radio_mode = args
             .get("radio_mode")
             .and_then(Value::as_bool)
             .unwrap_or(cfg.radio_mode_default);
+        let opt = "replace";
         self.client
-            .play_media(&ma_url, &token, &queue_id, &[uri], "play", radio_mode)
+            .play_media(&ma_url, &token, &queue_id, &[best.uri.clone()], opt, false)
             .await
             .map_err(|e| map_auth_error(e, is_personal))?;
+        if radio_mode {
+            let _ = self
+                .client
+                .set_autoplay(&ma_url, &token, &queue_id, true)
+                .await;
+        }
         let _ = player_id;
-        Ok(if radio_mode {
-            format!("Включил {label} и похожую музыку.")
+        let reply = if radio_mode {
+            format!("Включил {} и похожую музыку.", best.label)
         } else {
-            format!("Включил {label}.")
-        })
+            format!("Включил {}.", best.label)
+        };
+        let track_obj = json!({
+            "ID": best.uri,
+            "Title": best.title,
+            "Author": best.author,
+        });
+        let value = json!({
+            "ID": best.uri,
+            "Title": best.title,
+            "Author": best.author,
+            "track": track_obj,
+        });
+        Ok((reply, value))
     }
 
     async fn tool_smart_playlist(&self, args: &Value) -> Result<String, String> {
@@ -2353,7 +2481,7 @@ impl MusicAssistantPlugin {
 
         let queue_add = args.get("queue").and_then(Value::as_bool).unwrap_or(false);
         let shuffle = args.get("shuffle").and_then(Value::as_bool).unwrap_or(false);
-        let opt = if queue_add { "add" } else { "play" };
+        let opt = if queue_add { "add" } else { "replace" };
         self.client
             .play_media_opts(
                 &ma_url,
@@ -3427,6 +3555,209 @@ fn media_types_from_arg(raw: Option<&str>) -> Vec<&'static str> {
         "radio" => vec!["radio"],
         _ => vec!["track", "artist", "album", "playlist", "radio"],
     }
+}
+
+#[derive(Debug, Clone)]
+struct SearchCandidate {
+    uri: String,
+    title: String,
+    author: String,
+    label: String,
+}
+
+fn translit_ru_to_lat(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let mapped = match c {
+            'а' => "a",
+            'б' => "b",
+            'в' => "v",
+            'г' => "g",
+            'д' => "d",
+            'е' | 'ё' => "e",
+            'ж' => "zh",
+            'з' => "z",
+            'и' | 'й' => "i",
+            'к' => "k",
+            'л' => "l",
+            'м' => "m",
+            'н' => "n",
+            'о' => "o",
+            'п' => "p",
+            'р' => "r",
+            'с' => "s",
+            'т' => "t",
+            'у' => "u",
+            'ф' => "f",
+            'х' => "h",
+            'ц' => "ts",
+            'ч' => "ch",
+            'ш' => "sh",
+            'щ' => "sch",
+            'ъ' | 'ь' => "",
+            'ы' => "y",
+            'э' => "e",
+            'ю' => "yu",
+            'я' => "ya",
+            other => {
+                out.push(other);
+                continue;
+            }
+        };
+        out.push_str(mapped);
+    }
+    out
+}
+
+fn word_matches_fuzzy(q_word: &str, c_word: &str) -> bool {
+    if q_word == c_word {
+        return true;
+    }
+    let qt = translit_ru_to_lat(q_word);
+    let ct = translit_ru_to_lat(c_word);
+    if qt == ct {
+        return true;
+    }
+    let q_chars = qt.chars().count();
+    let c_chars = ct.chars().count();
+    if q_chars >= 4 && c_chars >= 4 {
+        let prefix: String = qt.chars().take(4).collect();
+        if ct.starts_with(&prefix) {
+            return true;
+        }
+        let c_prefix: String = ct.chars().take(4).collect();
+        if qt.starts_with(&c_prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+fn pick_best_search_item(res: &Value, types: &[&str], query: &str) -> Option<SearchCandidate> {
+    let q_norm = normalize_playlist_text(query);
+    let q_trans = translit_ru_to_lat(&q_norm);
+    let q_words: Vec<&str> = q_norm
+        .split_whitespace()
+        .filter(|w| w.chars().count() >= 2)
+        .collect();
+
+    let mut best: Option<(i32, usize, SearchCandidate)> = None;
+    let mut order_idx: usize = 0;
+
+    for t in types {
+        let key = match *t {
+            "track" => "tracks",
+            "artist" => "artists",
+            "album" => "albums",
+            "playlist" => "playlists",
+            "radio" => "radio",
+            _ => continue,
+        };
+        let kind_bonus: i32 = match *t {
+            "track" => 10,
+            "artist" => 8,
+            "album" => 6,
+            "playlist" => 4,
+            "radio" => 2,
+            _ => 0,
+        };
+        let Some(arr) = res.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in arr {
+            let uri = item.get("uri").and_then(Value::as_str).unwrap_or("");
+            if !is_safe_ma_uri(uri) {
+                continue;
+            }
+            let title = item.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            if title.is_empty() {
+                continue;
+            }
+            let author = item
+                .get("artists")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|x| x.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let t_norm = normalize_playlist_text(title);
+            let a_norm = normalize_playlist_text(author);
+            let t_trans = translit_ru_to_lat(&t_norm);
+            let a_trans = translit_ru_to_lat(&a_norm);
+            let t_words: Vec<&str> = t_norm.split_whitespace().collect();
+            let a_words: Vec<&str> = a_norm.split_whitespace().collect();
+
+            let mut score: i32 = kind_bonus;
+            if !q_norm.is_empty() {
+                if t_norm == q_norm || t_trans == q_trans {
+                    score += if *t == "artist" && q_words.len() <= 2 {
+                        1100
+                    } else {
+                        1000
+                    };
+                } else if t_norm.contains(&q_norm) || t_trans.contains(&q_trans) {
+                    score += 200;
+                }
+            }
+            if !q_words.is_empty() {
+                let mut matched_title = 0i32;
+                let mut matched_author = 0i32;
+                let mut all_in_title = true;
+                let mut all_in_combined = true;
+                for qw in &q_words {
+                    let in_t = t_words.iter().any(|tw| word_matches_fuzzy(qw, tw));
+                    let in_a = a_words.iter().any(|aw| word_matches_fuzzy(qw, aw));
+                    if in_t {
+                        matched_title += 1;
+                    } else {
+                        all_in_title = false;
+                    }
+                    if in_a {
+                        matched_author += 1;
+                    }
+                    if !in_t && !in_a {
+                        all_in_combined = false;
+                    }
+                }
+                score += matched_title * 120 + matched_author * 90;
+                if all_in_title {
+                    score += 600;
+                } else if all_in_combined {
+                    score += 500;
+                }
+            }
+            if *t == "artist" && !q_norm.is_empty() && word_matches_fuzzy(&q_norm, &t_norm) {
+                score += 750;
+            }
+            if *t == "playlist" && !a_norm.is_empty() && !q_words.is_empty() {
+                if q_words.iter().any(|qw| word_matches_fuzzy(qw, &a_trans)) {
+                    score += 150;
+                }
+            }
+
+            let label = if author.is_empty() {
+                title.to_owned()
+            } else {
+                format!("{author} — {title}")
+            };
+            let cand = SearchCandidate {
+                uri: uri.to_owned(),
+                title: title.to_owned(),
+                author: author.to_owned(),
+                label,
+            };
+            let replace = match &best {
+                None => true,
+                Some((bs, bidx, _)) => score > *bs || (score == *bs && order_idx < *bidx),
+            };
+            if replace {
+                best = Some((score, order_idx, cand));
+            }
+            order_idx += 1;
+        }
+    }
+    best.map(|(_, _, c)| c)
 }
 
 fn collect_search_items(res: &Value, types: &[&str]) -> Vec<(String, String)> {

@@ -1,6 +1,6 @@
 # Music Assistant для YaJarvis
 
-**Версия: 0.3.12** · `api: 2` · `min_core: 0.11.9` · `category: "media"` · `types: ["music"]`
+**Версия: 0.3.13** · `api: 2` · `min_core: 0.11.9` · `category: "media"` · `types: ["music"]`
 
 Плагин для подключения колонок **YaJarvis** к **Music Assistant 2.11+** с поддержкой разных пользователей на основании распознавания голоса: колонка узнаёт, кто говорит, и автоматически переключается на его аккаунт — со своими лайками, дизлайками, плейлистами и персональной волной. Включает управление очередью («Дальше», переключение, удаление), «Похожие», быстрые команды и прямой вывод звука на саму колонку через **Sendspin WebSocket → `music.pcm` → `aplay`**.
 
@@ -113,7 +113,7 @@ Sendspin **не требует mDNS**. Если колонка и Music Assistan
 ## Интеграция с виджетом «Плеер» (`music` RPC)
 
 - `snapshot` возвращает `{"value": {...}, "state": {...}}` с полями трека (`ID`, `Title`, `Author`, `Art`, `Thumb`, `Dur`), обложкой `cover`, позицией `pos`, длительностью `dur`, состоянием избранного (`can_like: true`, `liked`, `liked_ids`), признаком `can_reorder: true` и предстоящей очередью из MA (`queue`, `next` из `player_queues/items`).
-- Поддерживаются операции плеера `radio` (`player_queues/autoplay`), `related` (`radio_playlist://playlist/<текущий_трек>`), `queue_play` (`player_queues/play_index`), `unqueue` (`player_queues/delete_item`), `seek` (`player_queues/seek`), `play_id`, `like` (`music/favorites/set_item`: `true` / `null`) и `dislike` (`false` + `next`).
+- Поддерживаются операции плеера `radio` (`player_queues/autoplay`), `related` (`radio_playlist://playlist/<текущий_трек>`), `queue_play` (`player_queues/play_index`), `queue_move` (`player_queues/move_item`, drag-and-drop в «Дальше»), `unqueue` (`player_queues/delete_item`), `seek` (`player_queues/seek`), `play_id`, `like` (`music/favorites/set_item`: `true` / `null`) и `dislike` (`false` + `next`).
 - Перед отправкой в `music.pcm` применяется коэффициент громкости/приглушения, чтобы `jarvis-vqe` получал точный опорный сигнал AEC.
 - Для обложки предпочитается публичный URL (`image.path`), иначе формируется прокси-адрес `{ma_url}/imageproxy/{proxy_id}?size=512&fmt=jpg`.
 - `music.state` передаёт валидный объект `Remote` (`active`, `playing`, `paused`, `cur`, `cover`, `pos`, `dur`, `status`).

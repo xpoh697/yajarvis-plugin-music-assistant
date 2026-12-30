@@ -846,6 +846,30 @@ impl MaClient {
         .await
     }
 
+    pub async fn move_queue_item(
+        &self,
+        ma_url: &str,
+        token: &str,
+        queue_id: &str,
+        queue_item_id: &str,
+        pos_shift: i64,
+    ) -> Result<Value, MaError> {
+        if !is_safe_id(queue_id) || !is_safe_id(queue_item_id) {
+            return Err(MaError::InvalidInput("Некорректный ID очереди.".into()));
+        }
+        self.call(
+            ma_url,
+            token,
+            "player_queues/move_item",
+            json!({
+                "queue_id": queue_id,
+                "queue_item_id": queue_item_id,
+                "pos_shift": pos_shift
+            }),
+        )
+        .await
+    }
+
     pub async fn seek_queue(
         &self,
         ma_url: &str,

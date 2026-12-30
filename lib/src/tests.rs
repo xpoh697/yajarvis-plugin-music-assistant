@@ -1770,7 +1770,7 @@ async fn music_rpc_snapshot_wraps_value_and_extracts_track_metadata() {
 fn plugin_json_v0_3_0_manifest_checks() {
     let raw = include_str!("../../plugin.json");
     let manifest: Value = serde_json::from_str(raw).unwrap();
-    assert_eq!(manifest["version"], "0.3.12");
+    assert_eq!(manifest["version"], "0.3.13");
     assert_eq!(manifest["min_core"], "0.11.9");
     assert_eq!(manifest["types"], json!(["music"]));
 
@@ -1970,7 +1970,7 @@ async fn music_rpc_library_playlist_items_play_playlist_and_enqueue() {
         .collect();
     assert_eq!(play_calls.len(), 2);
     assert_eq!(play_calls[0]["media"], json!(["library://playlist/12"]));
-    assert_eq!(play_calls[0]["option"], "play");
+    assert_eq!(play_calls[0]["option"], "replace");
     assert_eq!(play_calls[0]["shuffle"], true);
     assert_eq!(play_calls[0]["start_item"], "library://track/102");
     assert_eq!(play_calls[1]["media"], json!(["library://track/102"]));
@@ -2302,4 +2302,116 @@ async fn virtual_liked_per_user_uses_exact_bound_token() {
         .map(|(a, _, _)| a.as_str())
         .collect();
     assert_eq!(fav_auths, vec!["Bearer vit_tok", "Bearer home_tok"]);
+}
+
+#[tokio::test]
+async fn music_rpc_queue_move_calls_ma_move_item() {
+    let (url, log) = spawn_mock_ma(|cmd, _args, _auth| match cmd.as_str() {
+        "players/all" => (
+            StatusCode::OK,
+            json!({"result": [{"player_id": "p1", "name": "Room", "playback_state": "playing"}]}),
+        ),
+        "player_queues/get_active_queue" => (
+            StatusCode::OK,
+            json!({"result": {"queue_id": "p1", "state": "playing", "current_index": 0, "elapsed_time": 1.0}}),
+        ),
+        "player_queues/items" => (
+            StatusCode::OK,
+            json!({"result": [
+                {"queue_item_id": "qi-10", "name": "Track A", "media_item": {"uri": "library://track/10", "name": "Track A"}},
+                {"queue_item_id": "qi-20", "name": "Track B", "media_item": {"uri": "library://track/20", "name": "Track B"}},
+                {"queue_item_id": "qi-30", "name": "Track C", "media_item": {"uri": "library://track/30", "name": "Track C"}}
+            ]}),
+        ),
+        "player_queues/move_item" => (StatusCode::OK, json!({"result": null})),
+        _ => (StatusCode::OK, json!({"result": null})),
+    })
+    .await;
+
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("tok"));
+    settings.insert("sendspin_enabled".into(), json!(false));
+    let plugin = MusicAssistantPlugin::new(&settings);
+
+    plugin
+        .handle_music_rpc(&json!({
+            "op": "queue_move",
+            "args": {"index": 2, "to": 0, "expected": "library://track/30"}
+        }))
+        .await
+        .unwrap();
+
+    let calls = log.lock().unwrap();
+    let mv = calls
+        .iter()
+        .find(|(_, c, _)| c == "player_queues/move_item")
+        .expect("move_item called");
+    assert_eq!(mv.2["queue_id"], "p1");
+    assert_eq!(mv.2["queue_item_id"], "qi-30");
+    assert_eq!(mv.2["pos_shift"], -2);
+}
+
+#[test]
+fn pick_best_search_item_handles_translit_fuzzy_and_artist_priority() {
+    let types = ["track", "artist", "album", "playlist", "radio"];
+    let res1 = json!({
+        "tracks": [
+            {"uri": "yandex_music://track/1", "name": "Перед Казнью", "artists": [{"name": "Plamenev"}]},
+            {"uri": "yandex_music://track/2", "name": "Ночь перед боем", "artists": [{"name": "Plamenev"}]}
+        ]
+    });
+    let best1 = pick_best_search_item(&res1, &types, "Пламя в ночь перед боем").unwrap();
+    assert_eq!(best1.uri, "yandex_music://track/2");
+    assert_eq!(best1.title, "Ночь перед боем");
+    assert_eq!(best1.author, "Plamenev");
+
+    let res2 = json!({
+        "tracks": [
+            {"uri": "library://track/158", "name": "Out of Death (Female)", "artists": [{"name": "Plamenev"}]}
+        ],
+        "artists": [
+            {"uri": "yandex_music://artist/9588066", "name": "Plamenev"}
+        ]
+    });
+    let best2 = pick_best_search_item(&res2, &types, "Пламенев").unwrap();
+    assert_eq!(best2.uri, "yandex_music://artist/9588066");
+    assert_eq!(best2.title, "Plamenev");
+}
+
+#[tokio::test]
+async fn music_rpc_play_returns_structured_track_value() {
+    let (url, _log) = spawn_mock_ma(|cmd, _args, _auth| match cmd.as_str() {
+        "players/all" => (
+            StatusCode::OK,
+            json!({"result": [{"player_id": "p1", "name": "Room", "playback_state": "playing"}]}),
+        ),
+        "music/search" => (
+            StatusCode::OK,
+            json!({"result": {"tracks": [
+                {"uri": "yandex_music://track/2", "name": "Ночь перед боем", "artists": [{"name": "Plamenev"}]}
+            ]}}),
+        ),
+        "player_queues/play_media" => (StatusCode::OK, json!({"result": null})),
+        "player_queues/get_active_queue" => (
+            StatusCode::OK,
+            json!({"result": {"queue_id": "p1", "state": "playing", "elapsed_time": 0.0}}),
+        ),
+        _ => (StatusCode::OK, json!({"result": null})),
+    })
+    .await;
+
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("tok"));
+    settings.insert("sendspin_enabled".into(), json!(false));
+    let plugin = MusicAssistantPlugin::new(&settings);
+
+    let out = plugin
+        .handle_music_rpc(&json!({"op": "play", "args": {"query": "Пламенев Ночь перед боем"}}))
+        .await
+        .unwrap();
+    assert_eq!(out["value"]["Title"], "Ночь перед боем");
+    assert_eq!(out["value"]["Author"], "Plamenev");
+    assert_eq!(out["value"]["track"]["Title"], "Ночь перед боем");
 }
