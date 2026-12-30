@@ -1770,7 +1770,7 @@ async fn music_rpc_snapshot_wraps_value_and_extracts_track_metadata() {
 fn plugin_json_v0_3_0_manifest_checks() {
     let raw = include_str!("../../plugin.json");
     let manifest: Value = serde_json::from_str(raw).unwrap();
-    assert_eq!(manifest["version"], "0.3.11");
+    assert_eq!(manifest["version"], "0.3.12");
     assert_eq!(manifest["min_core"], "0.11.9");
     assert_eq!(manifest["types"], json!(["music"]));
 
@@ -1799,4 +1799,507 @@ fn plugin_json_v0_3_0_manifest_checks() {
     assert!(!keys.contains(&"profile_tokens"));
     assert!(keys.contains(&"sendspin_enabled"));
     assert!(keys.contains(&"sendspin_url"));
+}
+
+#[tokio::test]
+async fn ma_client_falls_back_to_ws_when_api_returns_404() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = seen.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seen_conn = seen_srv.clone();
+            tokio::spawn(async move {
+                let mut peek = [0u8; 32];
+                let Ok(n) = stream.peek(&mut peek).await else {
+                    return;
+                };
+                if peek[..n].starts_with(b"POST /api") {
+                    let mut tmp = [0u8; 2048];
+                    let _ = stream.read(&mut tmp).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                while let Some(Ok(WsMessage::Text(text))) = ws.next().await {
+                    let Ok(req) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
+                    let id = req["message_id"].as_str().unwrap_or("").to_owned();
+                    let cmd = req["command"].as_str().unwrap_or("").to_owned();
+                    seen_conn.lock().unwrap().push(cmd.clone());
+                    let resp = match cmd.as_str() {
+                        "auth" => {
+                            assert_eq!(req["args"]["token"], "ws_tok_123");
+                            json!({"message_id": id, "result": {"authenticated": true}})
+                        }
+                        "players/all" => {
+                            json!({"message_id": id, "result": [{"player_id": "p1", "display_name": "Living Room"}]})
+                        }
+                        _ => json!({"message_id": id, "error_code": 1, "details": "unknown"}),
+                    };
+                    let _ = ws.send(WsMessage::Text(resp.to_string().into())).await;
+                }
+            });
+        }
+    });
+
+    let client = MaClient::new();
+    let players = client
+        .players_all(&format!("http://{addr}"), "ws_tok_123")
+        .await
+        .unwrap();
+    assert_eq!(players.len(), 1);
+    assert_eq!(players[0]["player_id"], "p1");
+    assert_eq!(*seen.lock().unwrap(), vec!["auth", "players/all"]);
+}
+
+#[tokio::test]
+async fn music_rpc_library_playlist_items_play_playlist_and_enqueue() {
+    let (url, log) = spawn_mock_ma(|cmd, args, _auth| match cmd.as_str() {
+        "players/all" => (
+            StatusCode::OK,
+            json!({"result": [{"player_id": "p1", "name": "Room", "playback_state": "playing"}]}),
+        ),
+        "music/playlists/library_items" => (
+            StatusCode::OK,
+            json!({"result": {
+                "items": [{
+                    "item_id": "12",
+                    "uri": "library://playlist/12",
+                    "name": "Road Trip",
+                    "owner": "vit",
+                    "track_count": 2,
+                    "metadata": {"images": [{"type": "thumb", "path": "https://img.example.org/pl12.jpg"}]}
+                }]
+            }}),
+        ),
+        "music/playlists/playlist_tracks" => {
+            assert_eq!(args["provider_instance_id_or_domain"], "library");
+            assert_eq!(args["item_id"], "12");
+            (
+                StatusCode::OK,
+                json!({"result": [
+                    {
+                        "uri": "library://track/101",
+                        "name": "First",
+                        "artists": [{"name": "Artist A"}],
+                        "duration": 180.0,
+                        "metadata": {"images": [{"type": "thumb", "path": "https://img.example.org/t101.jpg"}]}
+                    },
+                    {
+                        "uri": "library://track/102",
+                        "name": "Second",
+                        "artists": [{"name": "Artist B"}],
+                        "duration": 200.0
+                    }
+                ]}),
+            )
+        }
+        "player_queues/play_media" => (StatusCode::OK, json!({"result": null})),
+        "player_queues/get_active_queue" => (
+            StatusCode::OK,
+            json!({"result": {"queue_id": "p1", "state": "playing", "elapsed_time": 0.0}}),
+        ),
+        _ => (StatusCode::OK, json!({"result": null})),
+    })
+    .await;
+
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("tok"));
+    settings.insert("sendspin_enabled".into(), json!(false));
+    let plugin = MusicAssistantPlugin::new(&settings);
+
+    let lib = plugin
+        .handle_music_rpc(&json!({"op": "library", "args": {}}))
+        .await
+        .unwrap();
+    let pls = lib["value"]["playlists"].as_array().unwrap();
+    assert_eq!(pls.len(), 2);
+    assert_eq!(pls[0]["ID"], VIRTUAL_LIKED_ID);
+    assert_eq!(pls[0]["Title"], "Мне нравится");
+    assert_eq!(pls[1]["ID"], "library://playlist/12");
+    assert_eq!(pls[1]["Title"], "Road Trip");
+    assert_eq!(pls[1]["Author"], "vit");
+    assert_eq!(pls[1]["Count"], 2);
+    assert_eq!(pls[1]["Art"], "https://img.example.org/pl12.jpg");
+
+    let items = plugin
+        .handle_music_rpc(&json!({"op": "playlist_items", "args": {"id": "library://playlist/12", "refresh": true}}))
+        .await
+        .unwrap();
+    assert_eq!(items["value"]["total"], 2);
+    assert_eq!(items["value"]["tracks"][0]["ID"], "library://track/101");
+    assert_eq!(items["value"]["tracks"][0]["Art"], "https://img.example.org/t101.jpg");
+
+    plugin
+        .handle_music_rpc(&json!({
+            "op": "play_playlist",
+            "args": {"id": "library://playlist/12", "shuffle": true, "index": 1}
+        }))
+        .await
+        .unwrap();
+
+    plugin
+        .handle_music_rpc(&json!({
+            "op": "enqueue",
+            "args": {"id": "library://track/102"}
+        }))
+        .await
+        .unwrap();
+
+    let calls = log.lock().unwrap();
+    let play_calls: Vec<&Value> = calls
+        .iter()
+        .filter(|(_, c, _)| c == "player_queues/play_media")
+        .map(|(_, _, a)| a)
+        .collect();
+    assert_eq!(play_calls.len(), 2);
+    assert_eq!(play_calls[0]["media"], json!(["library://playlist/12"]));
+    assert_eq!(play_calls[0]["option"], "play");
+    assert_eq!(play_calls[0]["shuffle"], true);
+    assert_eq!(play_calls[0]["start_item"], "library://track/102");
+    assert_eq!(play_calls[1]["media"], json!(["library://track/102"]));
+    assert_eq!(play_calls[1]["option"], "add");
+}
+
+#[tokio::test]
+async fn snapshot_requests_50_queue_items_and_clears_cover_when_missing() {
+    let (url, log) = spawn_mock_ma(|cmd, _args, _auth| match cmd.as_str() {
+        "players/all" => (
+            StatusCode::OK,
+            json!({"result": [{"player_id": "p1", "name": "Room", "playback_state": "playing"}]}),
+        ),
+        "player_queues/get_active_queue" => (
+            StatusCode::OK,
+            json!({"result": {
+                "queue_id": "p1",
+                "state": "playing",
+                "elapsed_time": 12.0,
+                "current_index": 0,
+                "current_item": {
+                    "queue_item_id": "q1",
+                    "name": "No Cover Track",
+                    "duration": 180.0,
+                    "media_item": {
+                        "uri": "library://track/99",
+                        "name": "No Cover Track",
+                        "artists": [{"name": "Band"}]
+                    }
+                }
+            }}),
+        ),
+        "player_queues/items" => (StatusCode::OK, json!({"result": []})),
+        _ => (StatusCode::OK, json!({"result": null})),
+    })
+    .await;
+
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("tok"));
+    settings.insert("sendspin_enabled".into(), json!(false));
+    let plugin = MusicAssistantPlugin::new(&settings);
+
+    let snap = plugin
+        .handle_music_rpc(&json!({"op": "snapshot", "args": {}}))
+        .await
+        .unwrap();
+    assert_eq!(snap["value"]["cover"], "");
+    assert_eq!(snap["value"]["track"]["Art"], "");
+    assert_eq!(snap["value"]["track"]["Thumb"], "");
+    assert_eq!(snap["state"]["cover"], "");
+
+    let calls = log.lock().unwrap();
+    let q_call = calls
+        .iter()
+        .find(|(_, c, _)| c == "player_queues/items")
+        .expect("player_queues/items called");
+    assert_eq!(q_call.2["limit"], 50);
+}
+
+#[tokio::test]
+async fn music_rpc_virtual_liked_playlist_items_and_play_liked() {
+    let (url, log) = spawn_mock_ma(|cmd, args, _auth| match cmd.as_str() {
+        "players/all" => (
+            StatusCode::OK,
+            json!({"result": [{"player_id": "p1", "name": "Room", "playback_state": "playing"}]}),
+        ),
+        "music/tracks/library_items" => {
+            assert_eq!(args["favorite"], true);
+            (
+                StatusCode::OK,
+                json!({"result": [
+                    {
+                        "uri": "library://track/7",
+                        "name": "Fav One",
+                        "favorite": true,
+                        "artists": [{"name": "Artist 1"}],
+                        "duration": 120.0
+                    },
+                    {
+                        "uri": "library://track/8",
+                        "name": "Fav Two",
+                        "favorite": true,
+                        "artists": [{"name": "Artist 2"}],
+                        "duration": 150.0
+                    }
+                ]}),
+            )
+        }
+        "player_queues/play_media" => (StatusCode::OK, json!({"result": null})),
+        "player_queues/get_active_queue" => (
+            StatusCode::OK,
+            json!({"result": {"queue_id": "p1", "state": "playing", "elapsed_time": 0.0}}),
+        ),
+        _ => (StatusCode::OK, json!({"result": null})),
+    })
+    .await;
+
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("tok"));
+    settings.insert("sendspin_enabled".into(), json!(false));
+    let plugin = MusicAssistantPlugin::new(&settings);
+
+    let items = plugin
+        .handle_music_rpc(&json!({"op": "playlist_items", "args": {"id": VIRTUAL_LIKED_ID}}))
+        .await
+        .unwrap();
+    assert_eq!(items["value"]["total"], 2);
+    assert_eq!(items["value"]["tracks"][0]["ID"], "library://track/7");
+
+    plugin
+        .handle_music_rpc(&json!({"op": "play_playlist", "args": {"id": VIRTUAL_LIKED_ID, "index": 1}}))
+        .await
+        .unwrap();
+
+    plugin
+        .handle_music_rpc(&json!({"op": "play_liked", "args": {"shuffle": true}}))
+        .await
+        .unwrap();
+
+    let calls = log.lock().unwrap();
+    let play_calls: Vec<&Value> = calls
+        .iter()
+        .filter(|(_, c, _)| c == "player_queues/play_media")
+        .map(|(_, _, a)| a)
+        .collect();
+    assert_eq!(play_calls.len(), 2);
+    assert_eq!(play_calls[0]["media"], json!(["library://track/7", "library://track/8"]));
+    assert_eq!(play_calls[0]["start_item"], "library://track/8");
+    assert_eq!(play_calls[1]["shuffle"], true);
+}
+
+#[test]
+fn smart_select_playlist_ranks_exact_user_and_normalizes_ru() {
+    let lists = vec![
+        json!({"item_id": "1", "name": "All favorited tracks"}),
+        json!({"item_id": "2", "name": "Вечерний джаз и соул"}),
+        json!({"item_id": "3", "name": "Ёлка — Новый год"}),
+        json!({"item_id": "4", "name": "Дорога"}),
+        json!({"item_id": "5", "name": "Дорога домой 2026"}),
+    ];
+    assert_eq!(
+        smart_select_playlist(&lists, "плейлист дорога").unwrap()["item_id"],
+        "4"
+    );
+    assert_eq!(
+        smart_select_playlist(&lists, "елка новый год").unwrap()["item_id"],
+        "3"
+    );
+    assert_eq!(
+        smart_select_playlist(&lists, "вечерний джаз").unwrap()["item_id"],
+        "2"
+    );
+    assert!(is_liked_playlist_query("мои любимые треки"));
+    assert!(is_liked_playlist_query("мне нравится"));
+    assert_eq!(strip_shuffle_suffix("Дорога вперемешку"), ("Дорога".into(), true));
+}
+
+#[tokio::test]
+async fn smart_playlist_tool_visibility_verification_library_fallback_and_preserve_queue() {
+    let (url, log) = spawn_mock_ma(|cmd, args, _auth| match cmd.as_str() {
+        "players/all" => (
+            StatusCode::OK,
+            json!({"result": [{"player_id": "p1", "name": "Room", "playback_state": "playing"}]}),
+        ),
+        "music/search" => {
+            let q = args["search_query"].as_str().unwrap_or("");
+            if q.contains("Teardrop") {
+                (
+                    StatusCode::OK,
+                    json!({"result": {"tracks": [{
+                        "uri": "spotify://track/t1",
+                        "name": "Teardrop",
+                        "artists": [{"name": "Massive Attack"}]
+                    }]}}),
+                )
+            } else {
+                (StatusCode::OK, json!({"result": {"tracks": []}}))
+            }
+        }
+        "music/tracks/library_items" => {
+            let q = args["search"].as_str().unwrap_or("");
+            if q.contains("Breathe") {
+                (
+                    StatusCode::OK,
+                    json!({"result": [{
+                        "uri": "library://track/42",
+                        "name": "Breathe",
+                        "artists": [{"name": "Telepopmusik"}]
+                    }]}),
+                )
+            } else {
+                (StatusCode::OK, json!({"result": []}))
+            }
+        }
+        "player_queues/play_media" => (StatusCode::OK, json!({"result": null})),
+        "player_queues/get_active_queue" => (
+            StatusCode::OK,
+            json!({"result": {"queue_id": "p1", "state": "playing", "elapsed_time": 0.0}}),
+        ),
+        _ => (StatusCode::OK, json!({"result": null})),
+    })
+    .await;
+
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("tok"));
+    settings.insert("sendspin_enabled".into(), json!(false));
+    let plugin = MusicAssistantPlugin::new(&settings);
+    assert!(
+        !plugin
+            .tools()
+            .iter()
+            .any(|t| t["name"] == "ma_smart_playlist"),
+        "disabled by default"
+    );
+
+    settings.insert("smart_playlist_enabled".into(), json!(true));
+    settings.insert("smart_playlist_length".into(), json!(2));
+    plugin.configure(&settings);
+    assert!(
+        plugin
+            .tools()
+            .iter()
+            .any(|t| t["name"] == "ma_smart_playlist"),
+        "exposed when enabled"
+    );
+
+    // 1. Nothing confirmed -> queue must NOT be modified.
+    let miss_reply = plugin
+        .call_tool(
+            "ma_smart_playlist",
+            &json!({"tracks": [{"artist": "Nobody", "title": "Nothing"}]}),
+        )
+        .await
+        .unwrap();
+    assert!(miss_reply.contains("не изменена"));
+    assert!(
+        !log.lock()
+            .unwrap()
+            .iter()
+            .any(|(_, c, _)| c == "player_queues/play_media")
+    );
+
+    // 2. One via search, one via library fallback, one missing.
+    let ok_reply = plugin
+        .call_tool(
+            "ma_smart_playlist",
+            &json!({
+                "tracks": [
+                    {"artist": "Massive Attack", "title": "Teardrop"},
+                    {"artist": "Ghost", "title": "Missing Track"},
+                    {"artist": "Telepopmusik", "title": "Breathe"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(ok_reply.contains("2 треков"));
+    assert!(ok_reply.contains("Missing Track"));
+
+    let calls = log.lock().unwrap();
+    let play_call = calls
+        .iter()
+        .find(|(_, c, _)| c == "player_queues/play_media")
+        .expect("play_media called");
+    assert_eq!(
+        play_call.2["media"],
+        json!(["spotify://track/t1", "library://track/42"])
+    );
+}
+
+#[tokio::test]
+async fn virtual_liked_per_user_uses_exact_bound_token() {
+    let (url, log) = spawn_mock_ma(|cmd, _args, auth| match cmd.as_str() {
+        "music/playlists/library_items" => (StatusCode::OK, json!({"result": []})),
+        "music/tracks/library_items" => {
+            if auth.contains("vit_tok") {
+                (
+                    StatusCode::OK,
+                    json!({"result": [{"uri": "library://track/1", "name": "Vit Track", "favorite": true}]}),
+                )
+            } else {
+                (
+                    StatusCode::OK,
+                    json!({"result": [{"uri": "library://track/2", "name": "Home Track", "favorite": true}]}),
+                )
+            }
+        }
+        _ => (StatusCode::OK, json!({"result": null})),
+    })
+    .await;
+
+    let mut settings = Map::new();
+    settings.insert("ma_url".into(), json!(url));
+    settings.insert("ma_token".into(), json!("home_tok"));
+    settings.insert("profile_tokens".into(), json!("cb8fce62=vit_tok"));
+    settings.insert("sendspin_enabled".into(), json!(false));
+    let plugin = MusicAssistantPlugin::new(&settings);
+
+    let lib = plugin
+        .handle_music_rpc(&json!({"op": "library", "args": {}}))
+        .await
+        .unwrap();
+    let pls = lib["value"]["playlists"].as_array().unwrap();
+    assert_eq!(pls.len(), 2);
+    assert_eq!(pls[0]["ID"], "yajarvis://playlist/liked");
+    assert_eq!(pls[0]["Title"], "Мне нравится — Дом");
+    assert_eq!(pls[1]["ID"], "yajarvis://playlist/liked/cb8fce62");
+    assert!(pls[1]["Title"].as_str().unwrap().starts_with("Мне нравится — "));
+
+    let vit = plugin
+        .handle_music_rpc(&json!({"op": "playlist_items", "args": {"id": "yajarvis://playlist/liked/cb8fce62"}}))
+        .await
+        .unwrap();
+    assert_eq!(vit["value"]["tracks"][0]["Title"], "Vit Track");
+
+    let home = plugin
+        .handle_music_rpc(&json!({"op": "playlist_items", "args": {"id": "yajarvis://playlist/liked"}}))
+        .await
+        .unwrap();
+    assert_eq!(home["value"]["tracks"][0]["Title"], "Home Track");
+
+    let calls = log.lock().unwrap();
+    let fav_auths: Vec<&str> = calls
+        .iter()
+        .filter(|(_, c, _)| c == "music/tracks/library_items")
+        .map(|(a, _, _)| a.as_str())
+        .collect();
+    assert_eq!(fav_auths, vec!["Bearer vit_tok", "Bearer home_tok"]);
 }

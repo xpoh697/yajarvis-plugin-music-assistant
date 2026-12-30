@@ -1,8 +1,10 @@
 //! Minimal HTTP client for the Music Assistant 2.11+ JSON command API (`POST {ma_url}/api`).
 
+use futures_util::{SinkExt, StreamExt};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::time::Duration;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const PLAY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -212,6 +214,18 @@ impl MaClient {
         }
         if !status.is_success() {
             let detail = read_error_detail(&mut resp, &tok).await;
+            if status == StatusCode::NOT_FOUND && detail.is_none() {
+                match self.call_ws(&base, &tok, command, &args, timeout).await {
+                    Ok(val) => return Ok(val),
+                    Err(MaError::UserNotPermitted) => return Err(MaError::UserNotPermitted),
+                    Err(ws_err) => {
+                        eprintln!(
+                            "music-assistant: /api returned 404, /ws fallback failed: {}",
+                            ws_err.message_ru()
+                        );
+                    }
+                }
+            }
             return Err(MaError::HttpStatus(status.as_u16(), detail));
         }
         if let Some(len) = resp.content_length()
@@ -235,43 +249,82 @@ impl MaClient {
         }
         let val: Value =
             serde_json::from_slice(&buf).map_err(|_| MaError::BadResponse("невалидный JSON".into()))?;
-        let has_error_code = match val.get("error_code") {
-            Some(Value::Number(n)) => n.as_i64() != Some(0),
-            Some(Value::String(s)) => {
-                let t = s.trim();
-                !t.is_empty() && t != "0"
-            }
-            _ => false,
+        parse_ma_response_value(&val, &tok)
+    }
+
+    /// Fallback for Music Assistant installations without the HTTP `/api` endpoint.
+    async fn call_ws(
+        &self,
+        base_url: &str,
+        token: &str,
+        command: &str,
+        args: &Value,
+        timeout: Duration,
+    ) -> Result<Value, MaError> {
+        let ws_base = if let Some(rest) = base_url.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = base_url.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            return Err(MaError::InvalidUrl);
         };
-        let has_error_field = match val.get("error") {
-            Some(Value::Null) | None => false,
-            Some(Value::String(s)) => !s.trim().is_empty(),
-            Some(_) => true,
-        };
-        if has_error_code || has_error_field {
-            let raw_msg = val
-                .get("details")
-                .or_else(|| val.get("error"))
-                .map(|d| match d {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                })
-                .unwrap_or_else(|| "ошибка выполнения команды".into());
-            let msg = redact_token(&raw_msg, &tok);
-            let msg_lower = msg.to_ascii_lowercase();
-            if msg_lower.contains("unauthorized")
-                || msg_lower.contains("forbidden")
-                || msg_lower.contains("permission_denied")
-            {
-                return Err(MaError::UserNotPermitted);
+        let ws_url = format!("{ws_base}/ws");
+        let cmd_id = format!(
+            "yj-{}",
+            self.msg_counter
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let run = async {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+                .await
+                .map_err(|_| MaError::Network("ошибка WebSocket-подключения к /ws".into()))?;
+            let mut last_result = Value::Null;
+            for (id, method, params) in [
+                ("auth", "auth", json!({"token": token})),
+                (cmd_id.as_str(), command, args.clone()),
+            ] {
+                let req = json!({"message_id": id, "command": method, "args": params});
+                ws.send(WsMessage::Text(req.to_string().into()))
+                    .await
+                    .map_err(|_| MaError::Network("ошибка отправки команды в /ws".into()))?;
+                loop {
+                    let msg = ws
+                        .next()
+                        .await
+                        .ok_or_else(|| MaError::Network("соединение /ws закрыто".into()))?
+                        .map_err(|_| MaError::Network("ошибка приёма из /ws".into()))?;
+                    if msg.is_close() {
+                        return Err(MaError::Network("сервер закрыл соединение /ws".into()));
+                    }
+                    if !msg.is_text() && !msg.is_binary() {
+                        continue;
+                    }
+                    let data = msg.into_data();
+                    if data.len() > MAX_RESPONSE_BYTES {
+                        return Err(MaError::ResponseTooLarge);
+                    }
+                    let val: Value = serde_json::from_slice(&data)
+                        .map_err(|_| MaError::BadResponse("невалидный JSON из /ws".into()))?;
+                    if val.get("message_id").and_then(Value::as_str) != Some(id) {
+                        continue;
+                    }
+                    let res = parse_ma_response_value(&val, token)?;
+                    if id == "auth"
+                        && res != Value::Bool(true)
+                        && res.get("authenticated") != Some(&Value::Bool(true))
+                    {
+                        return Err(MaError::UserNotPermitted);
+                    }
+                    last_result = res;
+                    break;
+                }
             }
-            let truncated: String = msg.chars().take(180).collect();
-            return Err(MaError::BadResponse(truncated));
-        }
-        if let Some(result) = val.get("result") {
-            return Ok(result.clone());
-        }
-        Ok(val)
+            let _ = ws.close(None).await;
+            Ok(last_result)
+        };
+        tokio::time::timeout(timeout, run)
+            .await
+            .map_err(|_| MaError::Network("таймаут /ws".into()))?
     }
 
     pub async fn players_all(&self, ma_url: &str, token: &str) -> Result<Vec<Value>, MaError> {
@@ -319,6 +372,19 @@ impl MaClient {
         media_types: &[&str],
         limit: usize,
     ) -> Result<Value, MaError> {
+        self.search_with_timeout(ma_url, token, query, media_types, limit, PLAY_TIMEOUT)
+            .await
+    }
+
+    pub async fn search_with_timeout(
+        &self,
+        ma_url: &str,
+        token: &str,
+        query: &str,
+        media_types: &[&str],
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<Value, MaError> {
         let q: String = query.trim().chars().take(256).collect();
         if q.is_empty() {
             return Err(MaError::InvalidInput("Пустой поисковый запрос.".into()));
@@ -334,9 +400,35 @@ impl MaClient {
                 "limit": limit.clamp(1, 20),
                 "library_only": false
             }),
-            PLAY_TIMEOUT,
+            timeout,
         )
         .await
+    }
+
+    pub async fn library_search_tracks(
+        &self,
+        ma_url: &str,
+        token: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>, MaError> {
+        let q: String = query.trim().chars().take(256).collect();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let v = self
+            .call(
+                ma_url,
+                token,
+                "music/tracks/library_items",
+                json!({
+                    "search": q,
+                    "limit": limit.clamp(1, 20),
+                    "offset": 0
+                }),
+            )
+            .await?;
+        Ok(extract_array(v))
     }
 
     pub async fn play_media(
@@ -347,6 +439,22 @@ impl MaClient {
         uris: &[String],
         option: &str,
         radio_mode: bool,
+    ) -> Result<Value, MaError> {
+        self.play_media_opts(ma_url, token, queue_id, uris, option, radio_mode, false, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn play_media_opts(
+        &self,
+        ma_url: &str,
+        token: &str,
+        queue_id: &str,
+        uris: &[String],
+        option: &str,
+        radio_mode: bool,
+        shuffle: bool,
+        start_item: Option<&str>,
     ) -> Result<Value, MaError> {
         if !is_safe_id(queue_id) {
             return Err(MaError::InvalidInput("Некорректный queue_id.".into()));
@@ -371,19 +479,20 @@ impl MaClient {
             "play" | "add" | "next" | "replace" => option,
             _ => "play",
         };
-        self.call_with_timeout(
-            ma_url,
-            token,
-            "player_queues/play_media",
-            json!({
-                "queue_id": queue_id,
-                "media": media_uris,
-                "option": opt,
-                "radio_mode": false
-            }),
-            PLAY_TIMEOUT,
-        )
-        .await
+        let mut payload = json!({
+            "queue_id": queue_id,
+            "media": media_uris,
+            "option": opt,
+            "radio_mode": false
+        });
+        if shuffle {
+            payload["shuffle"] = json!(true);
+        }
+        if let Some(si) = start_item.map(str::trim).filter(|s| is_safe_ma_uri(s)) {
+            payload["start_item"] = json!(si);
+        }
+        self.call_with_timeout(ma_url, token, "player_queues/play_media", payload, PLAY_TIMEOUT)
+            .await
     }
 
     pub async fn library_playlists(
@@ -422,6 +531,34 @@ impl MaClient {
                 token,
                 "music/playlists/playlist_tracks",
                 json!({"db_playlist_id": db_playlist_id}),
+            )
+            .await?;
+        Ok(extract_array(v))
+    }
+
+    pub async fn playlist_tracks_by_ref(
+        &self,
+        ma_url: &str,
+        token: &str,
+        provider: &str,
+        item_id: &str,
+        force_refresh: bool,
+    ) -> Result<Vec<Value>, MaError> {
+        if !is_safe_id(provider) || !is_safe_id(item_id) {
+            return Err(MaError::InvalidInput("Некорректный ID плейлиста.".into()));
+        }
+        let v = self
+            .call(
+                ma_url,
+                token,
+                "music/playlists/playlist_tracks",
+                json!({
+                    "provider_instance_id_or_domain": provider,
+                    "item_id": item_id,
+                    "force_refresh": force_refresh,
+                    "limit": 500,
+                    "offset": 0
+                }),
             )
             .await?;
         Ok(extract_array(v))
@@ -489,6 +626,17 @@ impl MaClient {
         token: &str,
         limit: usize,
     ) -> Result<Vec<Value>, MaError> {
+        self.library_favorite_tracks_ordered(ma_url, token, limit, "random")
+            .await
+    }
+
+    pub async fn library_favorite_tracks_ordered(
+        &self,
+        ma_url: &str,
+        token: &str,
+        limit: usize,
+        order_by: &str,
+    ) -> Result<Vec<Value>, MaError> {
         let v = self
             .call(
                 ma_url,
@@ -498,7 +646,7 @@ impl MaClient {
                     "limit": limit.clamp(5, 200),
                     "offset": 0,
                     "favorite": true,
-                    "order_by": "random"
+                    "order_by": order_by
                 }),
             )
             .await?;
@@ -772,6 +920,46 @@ impl MaClient {
             _ => Err(MaError::InvalidInput(format!("Неизвестное действие: {action}."))),
         }
     }
+}
+
+fn parse_ma_response_value(val: &Value, token: &str) -> Result<Value, MaError> {
+    let has_error_code = match val.get("error_code") {
+        Some(Value::Number(n)) => n.as_i64() != Some(0),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            !t.is_empty() && t != "0"
+        }
+        _ => false,
+    };
+    let has_error_field = match val.get("error") {
+        Some(Value::Null) | None => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    };
+    if has_error_code || has_error_field {
+        let raw_msg = val
+            .get("details")
+            .or_else(|| val.get("error"))
+            .map(|d| match d {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_else(|| "ошибка выполнения команды".into());
+        let msg = redact_token(&raw_msg, token);
+        let msg_lower = msg.to_ascii_lowercase();
+        if msg_lower.contains("unauthorized")
+            || msg_lower.contains("forbidden")
+            || msg_lower.contains("permission_denied")
+        {
+            return Err(MaError::UserNotPermitted);
+        }
+        let truncated: String = msg.chars().take(180).collect();
+        return Err(MaError::BadResponse(truncated));
+    }
+    if let Some(result) = val.get("result") {
+        return Ok(result.clone());
+    }
+    Ok(val.clone())
 }
 
 fn extract_array(v: Value) -> Vec<Value> {

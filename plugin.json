@@ -1,7 +1,7 @@
 {
   "id": "music-assistant",
   "name": "Music Assistant",
-  "version": "0.3.11",
+  "version": "0.3.12",
   "description": "Подключение к Music Assistant 2.11+ с поддержкой разных пользователей по голосу: у каждого свои лайки, дизлайки, плейлисты и персональная волна. Очередь, «Похожие» и прямой звук через Sendspin.",
   "author": "xpoh697",
   "homepage": "https://github.com/xpoh697/yajarvis-plugin-music-assistant",
@@ -71,6 +71,21 @@
       "type": "bool",
       "hint": "Автоматически догружать похожие треки после окончания плейлиста или трека.",
       "default": false
+    },
+    {
+      "key": "smart_playlist_enabled",
+      "label": "Умный подбор музыки (LLM)",
+      "type": "bool",
+      "hint": "LLM сама формирует список треков по описанию настроения/темы, плагин проверяет их в MA и запускает очередь.",
+      "default": false
+    },
+    {
+      "key": "smart_playlist_length",
+      "label": "Длина умного плейлиста (треков)",
+      "type": "number",
+      "min": 1,
+      "max": 30,
+      "default": 15
     }
   ]
 }
